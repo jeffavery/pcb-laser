@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import app as app_module
 from app import (UnsupportedProjectError, enclosure_stl, kicad_drc, make_svg,
-                 project_preflight, selected_project_leds, validate_part_catalog)
+                 _inventory_candidate_score, check_parts_on_hand, project_preflight,
+                 selected_project_leds, validate_part_catalog)
 from board_compiler import compile_board
 
 
@@ -16,6 +17,45 @@ def part(reference, kind, value=None):
 
 
 class BoardCompilerAcceptanceTests(unittest.TestCase):
+    def test_inventory_matching_respects_identity_color_and_build_style(self):
+        item = lambda name, summary="", quantity=1: {
+            "name": name, "summary": summary, "uses": "", "notes": "",
+            "kind": "part", "quantity": quantity,
+        }
+        self.assertIsNotNone(_inventory_candidate_score(
+            part("U1", "ic8", "NE555P DIP-8"),
+            item("NE555P timer IC — DIP-8", quantity=10), "through-hole"))
+        self.assertIsNone(_inventory_candidate_score(
+            part("D1", "led", "Blue 0805 LED"),
+            item("0.96-inch yellow/blue OLED display"), "surface-mount"))
+        self.assertIsNone(_inventory_candidate_score(
+            part("R1", "resistor", "10 kΩ 0805"),
+            item("EDGELEC 10 kΩ ½ W axial resistor pack"), "surface-mount"))
+        self.assertIsNone(_inventory_candidate_score(
+            part("J1", "connector2", "2-pin SMD power connector"),
+            item("1602A 16×2 character LCD", "Display with a parallel connector"),
+            "surface-mount"))
+        self.assertIsNone(_inventory_candidate_score(
+            part("R1", "resistor", "0 Ω"),
+            item("2512 low-ohm current-sense resistor assortment — 1 to 100 mΩ"),
+            "surface-mount"))
+
+    def test_inventory_check_is_read_only_and_reports_shortages(self):
+        inventory = {
+            "locations": [{"id": 1, "name": "Drawer 3", "parent_id": None}],
+            "items": [{"id": 69, "name": "NE555P timer IC — DIP-8", "kind": "part",
+                       "quantity": 10, "location_id": 1, "summary": "555 timer",
+                       "uses": "", "notes": ""}],
+        }
+        design = {"components": [part("U1", "ic8", "NE555P DIP-8"),
+                                 part("D1", "led", "Blue 5 mm LED")]}
+        with patch.object(app_module, "load_parts_inventory", return_value=inventory):
+            result = check_parts_on_hand(design, "through-hole")
+        self.assertEqual(1, result["found"])
+        self.assertEqual(1, result["missing"])
+        self.assertEqual("Drawer 3", result["rows"][0]["match"]["location"])
+        self.assertEqual("missing", result["rows"][1]["status"])
+
     def assert_board_passes(self, design, style, enclosure=False):
         board = compile_board(design, style, enclosure)
         report = kicad_drc(board)

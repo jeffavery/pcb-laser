@@ -69,12 +69,17 @@
 .later { border-left: 5px solid var(--sky); color: var(--soft-ink); padding-left: 17px; }
 
 .idea { background: #e4f4ef; border: 2px solid #aad8c6; border-radius: 16px; color: #244d49; font-size: 1.25rem; font-weight: 650; padding: 19px 22px; }
-.prototype, .kicad-note, .supported-project, .project-explainer, .downloads, .ready-project { border: 2px solid #d9bc71; border-radius: 16px; padding: 21px; }
+.prototype, .kicad-note, .supported-project, .project-explainer, .downloads, .ready-project, .inventory-check { border: 2px solid #d9bc71; border-radius: 16px; padding: 21px; }
 .prototype { background: #fff6d9; }
 .supported-project { background: #e5f4eb; border-color: #91c8aa; }
 .ready-project { background: #e8f5fb; border-color: #96c8dc; }
 .project-explainer { background: #fff3d7; border-color: #f0c76b; }
 .downloads { background: #f2eefd; border-color: #c1ade8; }
+.inventory-check { background: #eef8f0; border-color: #9bc9a6; }
+.inventory-table { overflow-x: auto; }
+.inventory-table table { border-collapse: collapse; width: 100%; }
+.inventory-table th, .inventory-table td { border-bottom: 1px solid #c9ddce; padding: 10px 8px; text-align: left; vertical-align: top; }
+.part-found { color: #24643c; }.part-possible { color: #8a5a12; }.part-missing { color: #a13e36; }
 .utility-card { background: #fff !important; }
 .utility-card details { border-top: 1px solid var(--edge); margin-top: 14px; padding-top: 14px; }
 .utility-card summary { color: var(--ink); cursor: pointer; font-weight: 800; }

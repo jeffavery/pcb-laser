@@ -12,6 +12,7 @@ It also converts an uploaded KiCad `.kicad_pcb` file (or a ZIP containing one bo
 - Mirrored B.Cu laser SVG with board, drill, jumper, and enclosure mounting references.
 - Through-hole and surface-mount project styles.
 - Printable shopping list and beginner-oriented build instructions.
+- Live, read-only BOM comparison with the private Electronics Bench inventory, including likely matches, storage locations, assortment warnings, and a shortage-only shopping section.
 - Optional enclosure STL containing a base, lid, matching PCB standoffs, and battery space when required.
 - Account registration with administrator approval and encrypted per-user API keys.
 - Advanced conversion of existing KiCad board files.
@@ -42,6 +43,8 @@ On a fresh installation, open `/setup` through a trusted local connection to cre
 ## Configuration
 
 See `.env.example` for optional settings. AI keys are not configured globally: every approved user must save their own key under Settings. Without a personal key, AI project creation is disabled for that account.
+
+`PCB_INVENTORY_URL` may point to an Electronics Bench `/api/inventory` endpoint. The installed Compose configuration uses the private shared Docker network and does not expose inventory through the public PCB site. Inventory checks never reserve, subtract, or otherwise change stock.
 
 Registration requests always appear in the administrator screen. Email notifications additionally require SMTP configuration and a recipient selected in Admin.
 

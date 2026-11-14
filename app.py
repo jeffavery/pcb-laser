@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from contextlib import contextmanager
 from email.message import EmailMessage
@@ -489,6 +490,156 @@ def selected_led(value: str | None) -> tuple[str, dict[str, str]]:
 
 
 PROJECTS_FILE = Path("/data/projects.json")
+
+_INVENTORY_CACHE = {"loaded_at": 0.0, "data": None}
+_INVENTORY_LOCK = threading.Lock()
+
+
+def _inventory_location(location_id, locations: dict[int, dict]) -> str:
+    names, visited = [], set()
+    while location_id in locations and location_id not in visited:
+        visited.add(location_id)
+        location = locations[location_id]
+        names.append(location.get("name", ""))
+        location_id = location.get("parent_id")
+    return " / ".join(reversed([name for name in names if name])) or "Not placed yet"
+
+
+def load_parts_inventory() -> dict:
+    """Read the private Electronics Bench inventory, with a short live cache."""
+    url = os.environ.get("PCB_INVENTORY_URL", "").strip()
+    if not url:
+        raise ValueError("Parts inventory checking is not configured.")
+    with _INVENTORY_LOCK:
+        if (_INVENTORY_CACHE["data"] is not None and
+                time.monotonic() - _INVENTORY_CACHE["loaded_at"] < 30):
+            return _INVENTORY_CACHE["data"]
+        try:
+            response = requests.get(url, timeout=8)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data.get("items"), list) or not isinstance(data.get("locations"), list):
+                raise ValueError("The parts inventory returned an unexpected result.")
+        except (requests.RequestException, json.JSONDecodeError, ValueError) as error:
+            raise ValueError("The Parts app could not be reached right now.") from error
+        _INVENTORY_CACHE.update(data=data, loaded_at=time.monotonic())
+        return data
+
+
+def _part_text(value: str) -> str:
+    text = value.casefold().replace("μ", "u").replace("µ", "u").replace("ω", "ohm")
+    text = re.sub(r"(\d)\s*([kmunp]?)\s*(ohm|f)\b", r"\1\2\3", text)
+    text = re.sub(r"\bohms?\b", "ohm", text)
+    return re.sub(r"[^a-z0-9.+]+", " ", text).strip()
+
+
+def _electrical_value(value: str) -> str:
+    normalized = _part_text(value)
+    match = re.search(r"\b\d+(?:\.\d+)?(?:[kmunp](?:ohm|f)|ohm)\b", normalized)
+    return match.group(0) if match else ""
+
+
+def _inventory_candidate_score(part: dict, item: dict, style: str) -> int | None:
+    kind = str(part.get("kind", "")).casefold()
+    value = _part_text(str(part.get("value", "")))
+    name = _part_text(str(item.get("name", "")))
+    text = _part_text(" ".join(str(item.get(field, "")) for field in
+                                ("name", "summary", "uses", "notes")))
+    if item.get("kind") != "part" or not item.get("quantity"):
+        return None
+
+    markers = {
+        "resistor": ("resistor",), "capacitor": ("capacitor",), "led": ("led",),
+        "diode": ("diode",), "transistor": ("transistor", "bjt", "mosfet"),
+        "connector2": ("connector", "terminal", "header", "battery clip"),
+        "switch2": ("switch",),
+    }
+    if kind.startswith("ic"):
+        identities = re.findall(r"\b(?:ne555p?|tlc555|lm358|cd40106|74hc14|cd4017)\b", value)
+        if not identities or not any(identity in text for identity in identities):
+            return None
+        score = 100
+    else:
+        required = markers.get(kind, ())
+        marker_text = name if kind in {"connector2", "switch2"} else text
+        if required and not any(marker in marker_text for marker in required):
+            return None
+        if kind == "led" and "oled" in text:
+            return None
+        score = 20
+
+    electrical = _electrical_value(value)
+    if electrical:
+        if not re.search(rf"(?<![a-z0-9.]){re.escape(electrical)}(?![a-z0-9])", text):
+            return None
+        score += 50
+
+    for identity in re.findall(r"\b(?:2n\d+|bc\d+|s[89]\d{3}|1n\d+|ne555p?|tlc555|lm358|cd40106|74hc14|cd4017)\b", value):
+        if identity not in text:
+            return None
+        score += 45
+
+    if kind == "led":
+        colors = [color for color in LED_OPTIONS if re.search(rf"\b{color}\b", value)]
+        if colors and not any(re.search(rf"\b{color}\b", text) for color in colors):
+            return None
+        score += 20 if colors else 0
+
+    for package in ("0805", "1206", "soic", "sot 23", "dip 8", "dip 14", "dip 16"):
+        if package in value:
+            if package not in text:
+                return None
+            score += 25
+
+    if "smd" in value and not any(marker in text for marker in ("surface mount", "smd", "0805", "1206", "sot 23")):
+        return None
+
+    if style == "surface-mount" and kind in {"resistor", "capacitor", "led", "diode", "transistor"}:
+        if not any(marker in text for marker in ("surface mount", "smd", "0805", "1206", "sot 23")):
+            return None
+    if style == "through-hole" and any(marker in text for marker in ("surface mount", "smd", "0805", "1206")):
+        return None
+    if kind == "resistor" and not any(marker in value for marker in (" w", "watt")) and any(
+            marker in text for marker in ("wirewound", "aluminum housed", "ceramic bodied power")):
+        score -= 40
+    if any(marker in text for marker in ("assortment", "mixed", "kit", "organizer")):
+        score -= 8
+    if value and value in text:
+        score += 30
+    return score
+
+
+def check_parts_on_hand(design: dict, style: str) -> dict:
+    """Compare a generated BOM with live inventory without changing stock."""
+    try:
+        data = load_parts_inventory()
+    except ValueError as error:
+        return {"available": False, "message": str(error), "rows": [], "found": 0,
+                "total": len(design.get("components", []))}
+    locations = {location["id"]: location for location in data["locations"]}
+    rows, found = [], 0
+    for part in design.get("components", []):
+        candidates = []
+        for item in data["items"]:
+            score = _inventory_candidate_score(part, item, style)
+            if score is not None:
+                candidates.append((score, item))
+        candidates.sort(key=lambda candidate: (-candidate[0], candidate[1].get("name", "").casefold()))
+        match = candidates[0][1] if candidates and candidates[0][0] >= 20 else None
+        uncertain = bool(match and any(marker in _part_text(match.get("name", "")) for marker in
+                                       ("assortment", "mixed", "kit", "organizer")))
+        if match:
+            found += 1
+        rows.append({
+            "reference": part.get("reference", ""), "quantity": part.get("quantity", 1),
+            "value": part.get("value", ""), "description": part.get("description", ""),
+            "status": "possible" if uncertain else ("found" if match else "missing"),
+            "match": ({"name": match["name"], "quantity": match["quantity"],
+                       "location": _inventory_location(match.get("location_id"), locations)}
+                      if match else None),
+        })
+    return {"available": True, "message": "", "rows": rows, "found": found,
+            "total": len(rows), "missing": len(rows) - found}
 
 
 class UnsupportedProjectError(ValueError):
@@ -1602,10 +1753,12 @@ def generated_project_status(project_id: str):
         project, design = saved["brief"], saved["design"]
         enclosure_geometry = (board_dimensions(len(design["components"]), True)
                               if project.get("enclosure") else None)
+        inventory = check_parts_on_hand(design, project.get("style", "through-hole"))
         return render_template("generated-project.html", project=project, design=design,
                                led_info=LED_OPTIONS[project_leds(project)[0]],
                                enclosure_geometry=enclosure_geometry,
-                               battery_plan=project_battery_plan(project, design))
+                               battery_plan=project_battery_plan(project, design),
+                               inventory=inventory)
     if status.get("state") == "failed":
         try:
             projects = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
@@ -1787,8 +1940,9 @@ def generated_enclosure_stl(project_id: str):
 @app.get("/project/<project_id>/shopping-list")
 def generated_shopping_list(project_id: str):
     saved = load_generated_project(project_id)
+    inventory = check_parts_on_hand(saved["design"], saved["brief"].get("style", "through-hole"))
     return render_template("generated-shopping-list.html", project_id=project_id,
-                           design=saved["design"])
+                           design=saved["design"], inventory=inventory)
 
 
 @app.get("/build/blinking-led")
